@@ -26,8 +26,10 @@ mod riscv64;
 
 use cfg_if::cfg_if;
 use core::panic::PanicInfo;
+#[cfg(any(feature = "gbl_dev", feature = "gdb_debug", feature = "always-wait-gdb"))]
+use efi::efi_println;
 use efi::{
-    efi_global_allocator, efi_println, initialize,
+    efi_global_allocator, initialize,
     protocol::random_number_generator::{get_rng, RngAlgorithm},
     report_error_and_reset_with_global_entry, EfiEntry,
 };
@@ -74,9 +76,7 @@ fn generate_canary(entry: &EfiEntry) -> usize {
                 )
         } else {
             // It's better to crash on failure than to ignore the error.
-            canary
-                .inspect_err(|e| efi_println!(entry, "SECURITY ERROR: Failed to generate stack canary: {:?}", e))
-                .unwrap()
+            canary.expect("SECURITY ERROR: Failed to generate stack canary")
         }
     }
 }
@@ -180,5 +180,5 @@ pub unsafe extern "C" fn efi_main(image_handle: EfiHandle, systab_ptr: *mut EfiS
     #[cfg(any(feature = "gdb_debug", feature = "always-wait-gdb"))]
     let _ = wait_gdb(&entry).inspect_err(|_| efi_println!(entry, "Failed to wait gdb connection."));
 
-    app_main(entry).unwrap();
+    app_main(entry).expect("GBL unexpectedly returned from main");
 }

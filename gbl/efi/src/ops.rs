@@ -458,8 +458,10 @@ impl<'a, 'b> GblOps<'b> for Ops<'a, 'b> {
         };
         let flags = if one_shot { GBL_EFI_RESET_DATA_FLAG_ONE_SHOT } else { 0 };
         let mut data = ArrayVec::<u8, RESET_DATA_MAX_SIZE>::new();
-        data.try_extend_from_slice(reason.as_bytes()).unwrap();
-        data.try_extend_from_slice(GBL_EFI_RESET_DATA_GUID.as_bytes()).unwrap();
+        data.try_extend_from_slice(reason.as_bytes())
+            .expect("Reset reason does not fit in reset data");
+        data.try_extend_from_slice(GBL_EFI_RESET_DATA_GUID.as_bytes())
+            .expect("Reset data GUID does not fit in reset data");
         data.push(flags);
         rt.reset_system(EFI_RESET_TYPE_COLD, EFI_STATUS_SUCCESS, Some(&data))
     }
@@ -740,7 +742,8 @@ impl<'a, 'b> GblOps<'b> for Ops<'a, 'b> {
         match self.open_avb_protocol() {
             Ok(protocol) => {
                 #[cfg(not(test))]
-                let mut avb_properties_efi = AVB_PROPERTIES_STORAGE.try_lock().unwrap();
+                let mut avb_properties_efi =
+                    AVB_PROPERTIES_STORAGE.try_lock().ok_or(AvbIoError::Io)?;
                 // Blocking lock is used in unittests to ensure this function can be safely called
                 // from the separate threads, which must cause an error in UEFI environment.
                 #[cfg(test)]

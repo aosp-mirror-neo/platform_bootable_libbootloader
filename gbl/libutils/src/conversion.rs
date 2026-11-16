@@ -18,6 +18,7 @@
 //!   compile time.
 //! * For runtime values, use [From], [Into] or [InfallibleCast] for unsigned integers. If the
 //!   conversion can actually fail, use [TryFrom], [TryInto] and handle the error.
+//! * To split a `u64` into its high and low `u32` halves, use [split_u64].
 
 /// Converts the integer constant `$value` to the integer type expected by the context, failing to
 /// compile if the value doesn't fit.
@@ -151,6 +152,18 @@ impl_infallible_cast!(u32 => usize);
 impl_infallible_cast!(u64 => usize);
 impl_infallible_cast!(usize => u64);
 
+/// Splits `value` into its high and low 32 bits, returned as `(high, low)`.
+///
+/// ```
+/// use libutils::conversion::split_u64;
+///
+/// assert_eq!(split_u64(0x1234_5678_9abc_def0), (0x1234_5678, 0x9abc_def0));
+/// ```
+pub const fn split_u64(value: u64) -> (u32, u32) {
+    // Truncating to the low 32 bits is the intent here.
+    ((value >> 32) as u32, value as u32)
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -163,6 +176,14 @@ mod test {
         assert_eq!(U8_MAX, 255u8);
         assert_eq!(I8_MIN, -128i8);
         assert_eq!(size, 8u32);
+    }
+
+    #[test]
+    fn test_split_u64() {
+        assert_eq!(split_u64(0), (0, 0));
+        assert_eq!(split_u64(0x1234_5678_9abc_def0), (0x1234_5678, 0x9abc_def0));
+        assert_eq!(split_u64(u64::from(u32::MAX)), (0, u32::MAX));
+        assert_eq!(split_u64(u64::MAX), (u32::MAX, u32::MAX));
     }
 
     #[test]

@@ -220,14 +220,15 @@ impl<'a> FastbootBuffer<'a> {
 
     /// Gets the buffer
     pub(crate) fn get(&mut self) -> &mut [u8] {
-        self.buffer.as_mut().unwrap()
+        self.buffer.as_mut().expect("Fastboot buffer was already released")
     }
 }
 
 impl Drop for FastbootBuffer<'_> {
     fn drop(&mut self) {
         self.buffer.take();
-        gbl_clear_boot_buffer(self.entry, GBL_EFI_BOOT_BUFFER_TYPE_FASTBOOT_DOWNLOAD).unwrap();
+        gbl_clear_boot_buffer(self.entry, GBL_EFI_BOOT_BUFFER_TYPE_FASTBOOT_DOWNLOAD)
+            .expect("Failed to release the fastboot buffer");
     }
 }
 

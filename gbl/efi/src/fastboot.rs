@@ -39,6 +39,7 @@ use libgbl::{
     },
     GblOps,
 };
+use libutils::InfallibleCast;
 
 const FASTBOOT_WATCHDOG_TIMER_CODE: WatchdogTimerCode = WatchdogTimerCode::new(0x10000);
 const FASTBOOT_TRANSPORTS_MAX: usize = 8;
@@ -58,7 +59,8 @@ mod network_fastboot {
     const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
     /// Maximum synchronous storage write size per poll pass while a TCP session is active, bounding
     /// single-threaded UEFI `BlockIo` stalls so `smoltcp` keeps draining incoming RX packets.
-    const TCP_MAX_SYNC_WRITE_SLICE: NonZeroU64 = NonZeroU64::new(256 * 1024).unwrap();
+    const TCP_MAX_SYNC_WRITE_SLICE: NonZeroU64 =
+        NonZeroU64::new(256 * 1024).expect("TCP_MAX_SYNC_WRITE_SLICE must be nonzero");
 
     #[derive(PartialEq)]
     /// Represents the connection state resolution done by previous `accept_new` call.
@@ -121,7 +123,11 @@ mod network_fastboot {
                     // state.
                     if self.socket.is_established() {
                         self.socket.set_io_yield_threshold(1024 * 1024); // 1MB
-                        let remote = self.socket.get_socket().remote_endpoint().unwrap();
+                        let remote = self
+                            .socket
+                            .get_socket()
+                            .remote_endpoint()
+                            .expect("Established socket has no remote endpoint");
                         efi_println!(efi_entry, "TCP connection from {}", remote);
                         AcceptNewState::Accepted
                     } else if self.socket.time_since_last_listen() > DEFAULT_TIMEOUT {
@@ -263,7 +269,7 @@ impl Transport for EfiFastbootTransport<'_> {
         // Forces a yield to the executor if the data received/sent reaches a certain
         // threshold. This is to prevent the async code from holding up the CPU for too long
         // in case IO speed is high and the executor uses cooperative scheduling.
-        self.io_yield_counter.increment(len.try_into().unwrap()).await;
+        self.io_yield_counter.increment(len.cast()).await;
         // Notes: For `ReceiveMode::FixedLength` mode, any amount of data can be considered as a
         // packet. We rely on the backend to handle partial physical packet.
         Ok((len, 0))
@@ -339,7 +345,7 @@ pub(crate) fn efi_gbl_fastboot_entry<'a, G: GblOps<'a>>(
     #[cfg_attr(not(feature = "gbl_dev"), allow(unused_variables))] is_fuchsia: bool,
 ) {
     // Not expected to fail since this function is the only user of the buffer.
-    let mut buffer = FastbootBuffer::new(entry).unwrap();
+    let mut buffer = FastbootBuffer::new(entry).expect("Failed to get the fastboot buffer");
     let buffer = buffer.get();
 
     let boot_services = entry.system_table().boot_services();

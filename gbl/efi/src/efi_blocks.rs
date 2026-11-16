@@ -130,14 +130,29 @@ pub fn find_block_devices(efi_entry: &EfiEntry) -> Result<Vec<EfiGblDisk<'_>>, E
     // TODO(b/452455989) Buffer size and capacity can be configurable using vendor path.
     let gpt_buffer_size = gpt_buffer_size(GPT_MAX_NUM_ENTRIES)?;
     for (idx, handle) in block_dev_handles.handles().iter().enumerate() {
-        let block_io = bs.open_protocol::<BlockIoProtocol>(*handle).unwrap();
+        // Skips devices that fail, like `open_disk()` below, so one bad device doesn't hide the
+        // others.
+        let block_io = match bs.open_protocol::<BlockIoProtocol>(*handle) {
+            Ok(v) => v,
+            Err(e) => {
+                efi_println!(efi_entry, "Block #{idx} failed to open EFI_BLOCK_IO: {e}");
+                continue;
+            }
+        };
         // SAFETY: this code always executes at `EFI_TPL_APPLICATION`.
         let media = unsafe {
             block_io.with_lock::<EFI_TPL_APPLICATION, _>(efi_entry, || {
                 // SAFETY: the protocol is locked while we access `media`, we
-                // clone it here for safe access outside the critical section.
-                *block_io.media().unwrap()
+                // copy it here for safe access outside the critical section.
+                block_io.media().copied()
             })
+        };
+        let media = match media.map_err(Error::from) {
+            Ok(v) => v,
+            Err(e) => {
+                efi_println!(efi_entry, "Block #{idx} failed to read media: {e}");
+                continue;
+            }
         };
         if media.logical_partition {
             continue;

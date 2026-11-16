@@ -124,6 +124,7 @@ unsafe fn semihosting_call(op_code: OpCode, param: usize) -> Result<usize, Error
         slice::from_raw_parts,
         sync::atomic::{compiler_fence, AtomicUsize, Ordering},
     };
+    use libutils::conversion::split_u64;
     use x86_64::instructions::{
         hlt,
         port::{PortRead, PortWrite},
@@ -278,8 +279,9 @@ unsafe fn semihosting_call(op_code: OpCode, param: usize) -> Result<usize, Error
                     };
                     let dma_addr = ptr::addr_of_mut!(dma) as u64;
                     compiler_fence(Ordering::SeqCst);
-                    u32::write_to_port(FW_CFG_PORT_DMA_HIGH, ((dma_addr >> 32) as u32).to_be());
-                    u32::write_to_port(FW_CFG_PORT_DMA_LOW, (dma_addr as u32).to_be());
+                    let (dma_addr_high, dma_addr_low) = split_u64(dma_addr);
+                    u32::write_to_port(FW_CFG_PORT_DMA_HIGH, dma_addr_high.to_be());
+                    u32::write_to_port(FW_CFG_PORT_DMA_LOW, dma_addr_low.to_be());
                     compiler_fence(Ordering::SeqCst);
                     if (u32::from_be(ptr::read_volatile(ptr::addr_of!(dma.control)))
                         & FW_CFG_DMA_CTL_ERROR)

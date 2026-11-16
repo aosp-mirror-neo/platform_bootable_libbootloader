@@ -73,7 +73,7 @@ pub fn efi_android_boot(
         use fdt::Fdt;
         use liberror::Error;
         use libgbl::android_boot::device_tree::PROP_BOOTARGS;
-        use libutils::const_cast;
+        use libutils::{const_cast, conversion::split_u64, InfallibleCast};
         use safemath::SafeNum;
 
         const EFI_PAGE_SIZE: u64 = const_cast!(efi_types::EFI_PAGE_SIZE);
@@ -127,29 +127,28 @@ pub fn efi_android_boot(
                 core::slice::from_raw_parts_mut(ptr, len)
             }
         };
+        let bootargs = fdt.get_property("chosen", PROP_BOOTARGS)?;
         let efi_mmap = efi::exit_boot_services(entry, mmap_buffer)?;
         // SAFETY: We currently target at Cuttlefish emulator where images are provided valid.
         Ok(unsafe {
             boot::x86::boot_linux_bzimage(
                 kernel.raw(),
                 ramdisk,
-                fdt.get_property("chosen", PROP_BOOTARGS).unwrap(),
+                bootargs,
                 |e820_entries, efi_info| {
                     // "EL64" Signature tells the kernel it's a 64-bit EFI boot
                     efi_info.efi_loader_signature = 0x34364c45;
                     // Pass the physical address of the UEFI System Table
-                    efi_info.efi_systab = (systab_addr & 0xFFFFFFFF).try_into().unwrap();
-                    efi_info.efi_systab_hi = (systab_addr >> 32).try_into().unwrap();
+                    (efi_info.efi_systab_hi, efi_info.efi_systab) = split_u64(systab_addr.cast());
 
                     // Get the memory map.
                     let mmap_ptr = efi_mmap.buffer().as_ptr() as usize;
 
                     // Pass the Memory Map pointers and metadata
                     efi_info.efi_memdesc_version = efi_mmap.descriptor_version();
-                    efi_info.efi_memdesc_size = efi_mmap.descriptor_size().try_into().unwrap();
-                    efi_info.efi_memmap_size = efi_mmap.buffer().len().try_into().unwrap();
-                    efi_info.efi_memmap = (mmap_ptr & 0xFFFFFFFF).try_into().unwrap();
-                    efi_info.efi_memmap_hi = (mmap_ptr >> 32).try_into().unwrap();
+                    efi_info.efi_memdesc_size = efi_mmap.descriptor_size().try_into()?;
+                    efi_info.efi_memmap_size = efi_mmap.buffer().len().try_into()?;
+                    (efi_info.efi_memmap_hi, efi_info.efi_memmap) = split_u64(mmap_ptr.cast());
 
                     let mut idx = 0;
                     for mem in efi_mmap.into_iter() {
@@ -181,7 +180,7 @@ pub fn efi_android_boot(
                     // Sort the memory map entries by address as required by linux boot protocol.
                     e820_entries[0..idx].sort_unstable_by_key(|e820_entry| e820_entry.addr);
 
-                    Ok(idx.try_into().unwrap())
+                    Ok(idx.try_into()?)
                 },
                 0x9_0000,
             )?
@@ -276,8 +275,7 @@ pub fn efi_android_boot(
             let initrd_load_file2 = {
                 static INITRD_LOAD_FILE2: Mutex<Option<InitrdLoadFile2Protocol>> = Mutex::new(None);
                 let lf2 = MutexGuard::leak(INITRD_LOAD_FILE2.lock());
-                *lf2 = Some(InitrdLoadFile2Protocol(ramdisk));
-                lf2.as_mut().unwrap()
+                lf2.insert(InitrdLoadFile2Protocol(ramdisk))
             };
             let initrd_device_path = {
                 static INITRD_DEVICE_PATH: Mutex<InitrdDevicePathProtocol> =
@@ -307,9 +305,14 @@ pub fn efi_android_boot(
 /// Returns true if the kernel is compiled as a PE/COFF EFI binary (`CONFIG_EFI_STUB=y`).
 #[cfg(feature = "efi_boot_stub")]
 fn is_efi_boot_stub(kernel: &[u8]) -> bool {
-    if kernel.len() < 0x40 || &kernel[0..2] != b"MZ" {
+    use libutils::InfallibleCast;
+
+    if !kernel.starts_with(b"MZ") {
         return false;
     }
-    let pe_offset = u32::from_le_bytes(kernel[0x3c..0x40].try_into().unwrap()) as usize;
+    let Some(&pe_offset_bytes) = kernel.get(0x3c..).and_then(<[u8]>::first_chunk) else {
+        return false;
+    };
+    let pe_offset: usize = u32::from_le_bytes(pe_offset_bytes).cast();
     kernel.get(pe_offset..).unwrap_or_default().starts_with(b"PE\0\0")
 }

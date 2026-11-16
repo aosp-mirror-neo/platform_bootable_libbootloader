@@ -42,8 +42,9 @@ use gbl_async::{yield_now, YieldCounter};
 use liberror::{Error, Result};
 use libgbl::fastboot::fuchsia_fastboot_mdns_packet;
 use libgblutils::arch_timestamp;
+use libutils::InfallibleCast;
 use smoltcp::{
-    iface::{Config, Interface, SocketSet, SocketStorage},
+    iface::{Config, Interface, SocketHandle, SocketSet, SocketStorage},
     phy,
     phy::{Device, DeviceCapabilities, Medium},
     socket::{
@@ -174,7 +175,7 @@ pub struct EfiNetworkDevice<'a> {
 
 /// A transmit frame buffer in [`EfiNetworkDevice`]'s pool.
 struct TxFrame {
-    // Safety invariant: Allocated via `Box::into_raw(Box::new([0u8; ETHERNET_FRAME_BUFFER_SIZE]))`
+    // Safety invariant: Allocated via `Box::leak(Box::new([0u8; ETHERNET_FRAME_BUFFER_SIZE]))`
     // in `EfiNetworkDevice::new`, pairwise distinct from every other `TxFrame::buf`, and valid
     // until `EfiNetworkDevice::drop` frees it after shutting down the network protocol. When
     // `!self.in_flight`, the network protocol does not retain or access `self.buf`.
@@ -187,8 +188,7 @@ impl<'a> EfiNetworkDevice<'a> {
     fn new(protocol: NetworkProtocol<'a>, extra_tx_frames: usize, efi_entry: &'a EfiEntry) -> Self {
         let tx_frames = (0..extra_tx_frames + 1)
             .map(|_| TxFrame {
-                buf: NonNull::new(Box::into_raw(Box::new([0u8; ETHERNET_FRAME_BUFFER_SIZE])))
-                    .unwrap(),
+                buf: NonNull::from(Box::leak(Box::new([0u8; ETHERNET_FRAME_BUFFER_SIZE]))),
                 in_flight: false,
             })
             .collect();
@@ -215,7 +215,7 @@ impl Drop for EfiNetworkDevice<'_> {
         for frame in self.tx_frames.drain(..) {
             // SAFETY:
             // * By `TxFrame::buf`'s safety invariant, `frame.buf` was created via
-            //   `Box::into_raw(Box::new([0u8; ETHERNET_FRAME_BUFFER_SIZE]))` with matching layout
+            //   `Box::leak(Box::new([0u8; ETHERNET_FRAME_BUFFER_SIZE]))` with matching layout
             //   and global allocator, and is freed only once here as `drain(..)` removes each
             //   `TxFrame`.
             // * `self.protocol.shutdown()` above returned `Ok(())` or `Error::NotStarted`,
@@ -365,7 +365,7 @@ impl TxToken<'_, '_> {
                     );
                     // Panics if this fails, as we have effectively lost control over the network's
                     // use of our TX buffers.
-                    reset_simple_network(self.protocol).unwrap();
+                    reset_simple_network(self.protocol).expect("Failed to reset the network");
                     for frame in self.tx_frames.iter_mut() {
                         frame.in_flight = false;
                     }
@@ -471,11 +471,9 @@ fn find_net_device(efi_entry: &EfiEntry) -> Result<DeviceHandle> {
         }
     });
 
-    if candidates.is_empty() {
+    let Some(&(first_handle, _)) = candidates.first() else {
         return Err(Error::NotFound);
-    }
-
-    let first_handle = candidates.first().unwrap().0;
+    };
 
     // Find the first root NIC handle with an active link, falling back to the first root handle.
     let has_active_link = |&handle: &DeviceHandle| {
@@ -553,6 +551,8 @@ pub struct EfiTcpSocket<'a, 'b> {
     efi_net_dev: &'b mut EfiNetworkDevice<'a>,
     interface: Interface,
     socket_set: SocketSet<'b>,
+    tcp_socket_handle: SocketHandle,
+    mdns_socket_handle: SocketHandle,
     io_yield_counter: YieldCounter,
     last_listen_timestamp: Option<u64>,
     _time_update_event: Option<Event<'a, 'b>>,
@@ -590,8 +590,7 @@ impl<'a, 'b> EfiTcpSocket<'a, 'b> {
     /// Gets a reference to the smoltcp socket object.
     pub fn get_socket(&mut self) -> &mut TcpSocket<'b> {
         // We only consider single socket use case for now.
-        let handle = self.socket_set.iter().next().unwrap().0;
-        self.socket_set.get_mut::<TcpSocket>(handle)
+        self.socket_set.get_mut::<TcpSocket>(self.tcp_socket_handle)
     }
 
     /// Checks whether a socket connection is established.
@@ -639,7 +638,7 @@ impl<'a, 'b> EfiTcpSocket<'a, 'b> {
                 // Forces a yield to the executor if the data received/sent reaches a certain
                 // threshold. This is to prevent the async code from holding up the CPU for too long
                 // in case IO speed is high and the executor uses cooperative scheduling.
-                self.io_yield_counter.increment(recv_size.try_into().unwrap()).await;
+                self.io_yield_counter.increment(recv_size.cast()).await;
                 if recv_size > 0 {
                     if poll_due {
                         self.last_data_poll = now;
@@ -693,7 +692,7 @@ impl<'a, 'b> EfiTcpSocket<'a, 'b> {
                 // Forces a yield to the executor if the data received/sent reaches a certain
                 // threshold. This is to prevent the async code from holding up the CPU for too long
                 // in case IO speed is high and the executor uses cooperative scheduling.
-                self.io_yield_counter.increment(sent.try_into().unwrap()).await;
+                self.io_yield_counter.increment(sent.cast()).await;
                 has_progress |= sent > 0;
             }
 
@@ -741,8 +740,7 @@ impl<'a, 'b> EfiTcpSocket<'a, 'b> {
             [0xFF, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFB];
         let ip6_broadcast = Ipv6Address::from(IP6_BROADCAST_ADDR);
         let meta = UdpMetadata::from((ip6_broadcast, MDNS_PORT));
-        let handle = self.socket_set.iter().nth(1).unwrap().0;
-        let socket = self.socket_set.get_mut::<UdpSocket>(handle);
+        let socket = self.socket_set.get_mut::<UdpSocket>(self.mdns_socket_handle);
         if !socket.is_open()
             && let Err(e) = socket.bind(IpListenEndpoint { addr: None, port: MDNS_PORT })
         {
@@ -758,7 +756,7 @@ impl<'a, 'b> EfiTcpSocket<'a, 'b> {
 
 /// Returns a smoltcp time `Instant` value from a `Duration` timestamp.
 fn to_smoltcp_instant(ts: Duration) -> Instant {
-    Instant::from_micros(i64::try_from(ts.as_micros()).unwrap())
+    Instant::from_micros(i64::try_from(ts.as_micros()).expect("Timestamp overflows i64"))
 }
 
 /// Internal type that contains net driver interfaces and buffers for creating GBL network and
@@ -834,27 +832,22 @@ impl<'a, 'b, 'c> EfiGblNetworkInternal<'a, 'b, 'c> {
             let _ = self.timestamp.swap(0, Ordering::Relaxed);
 
             // Initializes notification functions.
-            if self.notify_fn.is_none() {
-                self.notify_fn = Some(Box::new(|_: EfiEvent| {
+            let notify = self.notify.get_or_insert_with(|| {
+                let notify_fn = self.notify_fn.insert(Box::new(|_: EfiEvent| {
                     self.timestamp.fetch_add(
                         NETWORK_TIMESTAMP_UPDATE_PERIOD.as_millis() as u64,
                         Ordering::Relaxed,
                     );
                 }));
-                self.notify =
-                    Some(EventNotify::new(Tpl::Callback, self.notify_fn.as_mut().unwrap()));
-            }
+                EventNotify::new(Tpl::Callback, notify_fn)
+            });
 
             // Creates a timer event for updating the global timestamp.
             let bs = self.efi_entry.system_table().boot_services();
             // SAFETY: the notification callback in `notify_fn` initialized above never allocates,
             // deallocates, or panics.
-            let event = unsafe {
-                bs.create_event_with_notification(
-                    EventType::TimerNotifySignal,
-                    self.notify.as_mut().unwrap(),
-                )
-            }?;
+            let event =
+                unsafe { bs.create_event_with_notification(EventType::TimerNotifySignal, notify) }?;
             bs.set_timer(&event, EFI_TIMER_DELAY_TIMER_PERIODIC, NETWORK_TIMESTAMP_UPDATE_PERIOD)?;
             Some(event)
         } else {
@@ -874,7 +867,11 @@ impl<'a, 'b, 'c> EfiGblNetworkInternal<'a, 'b, 'c> {
             &mut self.efi_net_dev,
             to_smoltcp_instant(Duration::ZERO),
         );
-        interface.update_ip_addrs(|ip_addrs| ip_addrs.push(IpCidr::new(ll_ip6_addr, 64)).unwrap());
+        interface.update_ip_addrs(|ip_addrs| {
+            ip_addrs
+                .push(IpCidr::new(ll_ip6_addr, 64))
+                .expect("New interface has no free IP address slots")
+        });
 
         // Generates Fuchsia Fastboot MDNS packet.
         let eth_mac = ll_mac.as_bytes();
@@ -895,7 +892,7 @@ impl<'a, 'b, 'c> EfiGblNetworkInternal<'a, 'b, 'c> {
         // Fastboot sends short framed responses (e.g. `INFO` followed by `OKAY`); disable Nagle so
         // `OKAY` is never held waiting for the host's delayed ACK of a preceding `INFO`.
         tcp_socket.set_nagle_enabled(false);
-        let _ = socket_set.add(tcp_socket);
+        let tcp_socket_handle = socket_set.add(tcp_socket);
         // Creates a UDP socket for MDNS broadcast.
         let udp_tx_packet_buffer = PacketBuffer::new(
             &mut self.udp_tx_metadata_buffer[..],
@@ -906,12 +903,14 @@ impl<'a, 'b, 'c> EfiGblNetworkInternal<'a, 'b, 'c> {
             &mut self.udp_rx_payload_buffer[..],
         );
         let udp_socket = UdpSocket::new(udp_rx_packet_buffer, udp_tx_packet_buffer);
-        let _ = socket_set.add(udp_socket);
+        let mdns_socket_handle = socket_set.add(udp_socket);
         Ok(EfiTcpSocket {
             efi_entry: self.efi_entry,
             efi_net_dev: &mut self.efi_net_dev,
             interface,
             socket_set,
+            tcp_socket_handle,
+            mdns_socket_handle,
             io_yield_counter: YieldCounter::new(u64::MAX),
             last_listen_timestamp: None,
             _time_update_event,
@@ -948,8 +947,7 @@ impl<'a, 'b, 'c: 'b> EfiGblNetwork<'a, 'b, 'c> {
     ) -> Result<EfiTcpSocket<'a, 'b>> {
         // Drops any existing network first to release the global event notify function.
         self.0 = None;
-        self.0 = Some(EfiGblNetworkInternal::new(efi_entry, timestamp)?);
-        self.0.as_mut().unwrap().create_socket()
+        self.0.insert(EfiGblNetworkInternal::new(efi_entry, timestamp)?).create_socket()
     }
 }
 

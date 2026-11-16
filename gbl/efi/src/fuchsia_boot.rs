@@ -95,7 +95,7 @@ pub fn efi_fuchsia_boot(
         // if none is provided.
         let item_size = zbi::ZbiContainer::parse(&mut zbi_items[..])?.container_size()?;
         let (_, remains) = zbi_items.split_at_mut(item_size);
-        let _ = efi::exit_boot_services(efi_entry, remains).unwrap();
+        let _ = efi::exit_boot_services(efi_entry, remains)?;
         // SAFETY: The kernel has passed libavb verification or device is unlocked, in which case we
         // assume the caller has addressed all safety and security concerns.
         unsafe { boot::aarch64::jump_zircon_el2_or_lower(kernel, zbi_items) };
@@ -116,7 +116,7 @@ pub fn efi_fuchsia_boot(
 
         // `exit_boot_service` returnes EFI memory map that is used to derive and append MEM_CONFIG
         // items.
-        let efi_memory_map = efi::exit_boot_services(efi_entry, &mut mem_map_buf).unwrap();
+        let efi_memory_map = efi::exit_boot_services(efi_entry, &mut mem_map_buf)?;
 
         add_memory_items(&efi_memory_map, efi_memory_attribute_table.as_ref(), &mut items)?;
 
@@ -239,7 +239,7 @@ where
     let used_payload = provided_payload_size - tail.len();
     header.descriptor_size = size_of::<EfiMemoryDescriptor>().try_into().map_err(Error::from)?;
     header.number_of_entries =
-        (used_payload / size_of::<EfiMemoryDescriptor>()).try_into().unwrap();
+        (used_payload / size_of::<EfiMemoryDescriptor>()).try_into().map_err(Error::from)?;
     header.reserved = 0;
     header.version = 1;
 
