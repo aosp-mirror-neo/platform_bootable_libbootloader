@@ -33,7 +33,7 @@
 #include <uefi/types.h>
 
 static const uint64_t GBL_EFI_AVB_PROTOCOL_REVISION =
-    GBL_PROTOCOL_REVISION(1, 0);
+    GBL_PROTOCOL_REVISION(1, 1);
 
 EFI_GUID(GBL_EFI_AVB_PROTOCOL_GUID, 0x6bc66b9a, 0xd5c9, 0x4c02, 0x9d, 0xa9,
          0x50, 0xaf, 0x19, 0x8d, 0x91, 0x2c);
@@ -85,6 +85,16 @@ EFI_ENUM(GblEfiAvbLockType, uint8_t, GBL_EFI_AVB_LOCK_TYPE_DEVICE,
 
 EFI_ENUM(GblEfiAvbLockState, uint8_t, GBL_EFI_AVB_LOCK_STATE_UNLOCKED,
          GBL_EFI_AVB_LOCK_STATE_LOCKED);
+
+EFI_ENUM(GblEfiAvbConfirmationType, uint32_t,
+         GBL_EFI_AVB_CONFIRMATION_TYPE_LOCK,
+         GBL_EFI_AVB_CONFIRMATION_TYPE_UNLOCK,
+         GBL_EFI_AVB_CONFIRMATION_TYPE_LOCK_CRITICAL,
+         GBL_EFI_AVB_CONFIRMATION_TYPE_UNLOCK_CRITICAL);
+
+EFI_ENUM(GblEfiAvbConfirmationResult, uint32_t,
+         GBL_EFI_AVB_CONFIRMATION_RESULT_DECLINED = 0,
+         GBL_EFI_AVB_CONFIRMATION_RESULT_CONFIRMED);
 
 typedef struct {
   // On input - `base_name` buffer size
@@ -170,6 +180,12 @@ typedef struct GblEfiAvbProtocol {
                                 /* in */ GblEfiAvbLockState state);
 
   EfiStatus (*factory_data_reset)(struct GblEfiAvbProtocol* self);
+
+  // Added in revision 1.1.
+  EfiStatus (*request_user_confirmation)(
+      struct GblEfiAvbProtocol* self,
+      /* in */ GblEfiAvbConfirmationType type,
+      /* out */ GblEfiAvbConfirmationResult* result);
 } GblEfiAvbProtocol;
 
 #endif  //__GBL_AVB_PROTOCOL_H__

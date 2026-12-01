@@ -34,7 +34,7 @@ boards. However, this protocol must be implemented on production devices.
 ### Revision Number
 
 ```c
-#define GBL_EFI_AVB_PROTOCOL_REVISION GBL_PROTOCOL_REVISION(1, 0)
+#define GBL_EFI_AVB_PROTOCOL_REVISION GBL_PROTOCOL_REVISION(1, 1)
 ```
 
 See [GBL Custom Protocol Revisions][custom_protocol_revisions] for details about
@@ -55,6 +55,7 @@ typedef struct _GBL_EFI_AVB_PROTOCOL {
   GBL_EFI_AVB_HANDLE_VERIFICATION_RESULT HandleVerificationResult;
   GBL_EFI_AVB_WRITE_LOCK_STATE           WriteLockState;
   GBL_EFI_AVB_FACTORY_DATA_RESET         FactoryDataReset;
+  GBL_EFI_AVB_REQUEST_USER_CONFIRMATION  RequestUserConfirmation;
 } GBL_EFI_AVB_PROTOCOL;
 ```
 
@@ -117,6 +118,12 @@ Locks or unlocks the device lock or device critical lock. See
 
 Performs a factory data reset (FDR), securely erasing all user data. See
 [`FactoryDataReset()`][factory_data_reset] for more information.
+
+#### RequestUserConfirmation
+
+Requests user confirmation for a security-sensitive operation before it is
+performed. Added in revision 1.1. See
+[`RequestUserConfirmation()`][request_user_confirmation] for more information.
 
 ## GBL_EFI_AVB_PROTOCOL.ReadPartitionAttributes()
 
@@ -778,10 +785,11 @@ STATIC CONST GBL_EFI_AVB_BOOT_COLOR_FLAGS GBL_EFI_AVB_BOOT_COLOR_RED_EIO = 0x1 <
 
 ##### GBL_EFI_AVB_BOOT_COLOR_RED
 
-Flag indicating a verification failure, including fatal errors on unlocked
-devices and missing required partitions on locked devices. A corresponding
-notification [must][boot_flow_red] be shown to inform the user that no valid OS
-was detected. Boot cannot proceed.
+Flag indicating that no valid OS was found. Set when verification fails or a
+required partition is not verified on a locked device, or when verification
+cannot complete (e.g. I/O error or invalid `vbmeta` metadata) on an unlocked
+device. The [no valid OS][boot_flow_red] error must be shown and boot cannot
+proceed.
 
 Note: The dev GBL will attempt to boot using unverified images on an unlocked
 device, even after a fatal verification failure and `COLOR_RED` has been
@@ -789,30 +797,32 @@ reported to the firmware.
 
 ##### GBL_EFI_AVB_BOOT_COLOR_ORANGE
 
-Flag indicating that the device is unlocked (regardless of the verification
-result). A corresponding notification [must][boot_flow_orange] be shown to
-obtain user confirmation before proceeding with the boot. HLOS functionality may
-be limited.
+Flag indicating that the device is unlocked and the OS was loaded, regardless of
+the verification result. The [unlocked device][boot_flow_orange] warning must be
+shown before boot continues.
 
 ##### GBL_EFI_AVB_BOOT_COLOR_YELLOW
 
-Flag indicating that device is locked and verification passed using a
-user-provided custom key. A corresponding notification [must][boot_flow_yellow]
-be shown to obtain user confirmation before proceeding with the boot.
+Flag indicating that the device is locked and verification passed with a custom
+root of trust (`GBL_EFI_AVB_KEY_VALIDATION_STATUS_VALID_CUSTOM_KEY` from
+[`ValidateVbmetaPublicKey()`][validate_vbmeta_public_key]). The
+[custom root of trust][boot_flow_yellow] warning must be shown before boot
+continues.
 
 ##### GBL_EFI_AVB_BOOT_COLOR_GREEN
 
-Flag indicating that device is locked and verification passed. Boot can proceed.
+Flag indicating that the device is locked and verification passed with the
+device root of trust (`GBL_EFI_AVB_KEY_VALIDATION_STATUS_VALID` from
+[`ValidateVbmetaPublicKey()`][validate_vbmeta_public_key]). The boot continues.
 
 ##### GBL_EFI_AVB_BOOT_COLOR_RED_EIO
 
-Flag indicating the device has rebooted due to [dm-verity][dmv_error] hash tree
-corruption (detected via [`ReadDeviceStatus`][read_device_status]), or this
-error occurred on a previous boot and a system update has not been applied
-since. A corresponding notification [must][boot_flow_red_eio] be shown to obtain
-user confirmation before proceeding with the dialogs for other colors and boot
-in degraded mode, allowing the device to receive a future update that resolves
-the issue.
+Flag indicating that the device is in dm-verity `eio` mode, set alongside
+`ORANGE`, `YELLOW`, or `GREEN` (never `RED`). The device enters this mode after
+a [dm-verity][dmv_error] hash tree corruption (reported via
+[`ReadDeviceStatus()`][read_device_status]) and remains in it until a new OS is
+detected. The [dm-verity corruption][boot_flow_red_eio] warning must be shown
+before any `ORANGE` or `YELLOW` warning.
 
 #### GBL_EFI_AVB_PROPERTY
 
@@ -884,7 +894,7 @@ typedef struct {
 
 Represents the verification result using `GBL_EFI_AVB_BOOT_COLOR_FLAGS`. Only
 one of the following may be set at a time to indicate the boot state for
-firmware to request user confirmation, as required by the boot flow
+firmware to communicate to the user, as required by the boot flow
 [documentation][boot_flow]:
 
 1. `GBL_EFI_AVB_BOOT_COLOR_RED`
@@ -894,7 +904,7 @@ firmware to request user confirmation, as required by the boot flow
 
 `GBL_EFI_AVB_BOOT_COLOR_RED_EIO` may be set alongside `ORANGE`, `YELLOW` and
 `GREEN` colors to indicate that a dm-verity (hash tree) error occurred,
-requiring an additional user confirmation [dialog][boot_flow_red_eio].
+requiring an additional [warning][boot_flow_red_eio].
 
 See the corresponding section above for more details.
 
@@ -953,8 +963,8 @@ used for:
 3. Handle data for all partitions loaded by GBL, including device-specific
    partitions requested through
    [`ReadPartitionAttributes()`][read_partition_attributes].
-4. Display the appropriate UI and obtain user confirmation for states that may
-   affect the device's security guarantees.
+4. Display the appropriate UI for states that may affect the device's security
+   guarantees.
 
 Note: The data pointed to by `Result` (including the loaded partitions and
 properties buffers) is valid only for the duration of this call and becomes
@@ -1009,9 +1019,18 @@ The _DEVICE_ lock has the following effects:
 
 When changing _DEVICE_ lock state, this function implementation must:
 
-1. Display a relevant UI dialog and obtain user consent
+1. Ensure the user has consented, see below for details
 2. Reset all stored vbmeta rollback indices to zero
 3. Ensure a factory data reset is performed; see below for details
+
+###### Lock State User Consent
+
+Changing the _DEVICE_ lock state requires user consent before any user data is
+erased. On revision 1.1 and later, the caller must call
+[`RequestUserConfirmation()`][request_user_confirmation] before the factory data
+reset triggered by the lock state change and treat the resulting approval as
+single-use, valid only for the matching lock change, and invalid after a reboot.
+On previous revisions `WriteLockState()` must obtain user consent itself.
 
 ###### Lock State FDR
 
@@ -1019,10 +1038,12 @@ Changing the state of the _DEVICE_ lock MUST be accompanied by a factory data
 reset. To make this easier, GBL guarantees that it will always execute this
 sequence when changing the _DEVICE_ lock with `WriteLockState()`:
 
-1. Use Block I/O protocols to erase all partitions marked with
+1. Call `GBL_EFI_AVB_PROTOCOL.RequestUserConfirmation()` (revision 1.1 or later)
+   and continue only if the user confirms
+2. Use Block I/O protocols to erase all partitions marked with
    `GBL_EFI_AVB_PARTITION_FLAG_FDR`
-2. Call `GBL_EFI_AVB_PROTOCOL.FactoryDataReset()`
-3. Call `GBL_EFI_AVB_PROTOCOL.WriteLockState()`
+3. Call `GBL_EFI_AVB_PROTOCOL.FactoryDataReset()`
+4. Call `GBL_EFI_AVB_PROTOCOL.WriteLockState()`
 
 It is security-critical that no user data is allowed to leak across lock state
 modifications in either direction. GBL calls `FactoryDataReset()` and
@@ -1142,6 +1163,115 @@ re-initialize these partitions with default contents during FDR if desired.
 | `EFI_SUCCESS` | FDR completed and user data has been securely erased. |
 | Any error     | FDR failed.                                           |
 
+## GBL_EFI_AVB_PROTOCOL.RequestUserConfirmation()
+
+### Summary
+
+Requests user confirmation for a security-sensitive operation before it is
+performed. Added in revision 1.1.
+
+### Prototype
+
+```c
+typedef
+EFI_STATUS
+(EFIAPI *GBL_EFI_AVB_REQUEST_USER_CONFIRMATION)(
+  IN GBL_EFI_AVB_PROTOCOL             *Self,
+  IN GBL_EFI_AVB_CONFIRMATION_TYPE    Type,
+  OUT GBL_EFI_AVB_CONFIRMATION_RESULT *Result
+  );
+```
+
+### Related Definitions
+
+#### GBL_EFI_AVB_CONFIRMATION_TYPE
+
+```c
+enum {
+  GBL_EFI_AVB_CONFIRMATION_TYPE_LOCK,
+  GBL_EFI_AVB_CONFIRMATION_TYPE_UNLOCK,
+  GBL_EFI_AVB_CONFIRMATION_TYPE_LOCK_CRITICAL,
+  GBL_EFI_AVB_CONFIRMATION_TYPE_UNLOCK_CRITICAL,
+};
+typedef UINT32 GBL_EFI_AVB_CONFIRMATION_TYPE;
+```
+
+##### GBL_EFI_AVB_CONFIRMATION_TYPE_LOCK
+
+Confirm locking the _DEVICE_ lock, requested before user data is erased and
+[`WriteLockState()`][write_lock_state] is called. Required since revision 1.1.
+See the Android [lock confirmation][lock_confirmation] screen.
+
+##### GBL_EFI_AVB_CONFIRMATION_TYPE_UNLOCK
+
+Confirm unlocking the _DEVICE_ lock, requested before user data is erased and
+[`WriteLockState()`][write_lock_state] is called. Required since revision 1.1.
+See the Android [unlock confirmation][unlock_confirmation] screen.
+
+##### GBL_EFI_AVB_CONFIRMATION_TYPE_LOCK_CRITICAL
+
+Confirm locking the _CRITICAL_ lock. No user data is erased. Not required.
+
+##### GBL_EFI_AVB_CONFIRMATION_TYPE_UNLOCK_CRITICAL
+
+Confirm unlocking the _CRITICAL_ lock. No user data is erased. Not required.
+
+#### GBL_EFI_AVB_CONFIRMATION_RESULT
+
+```c
+enum {
+  GBL_EFI_AVB_CONFIRMATION_RESULT_DECLINED = 0,
+  GBL_EFI_AVB_CONFIRMATION_RESULT_CONFIRMED,
+};
+typedef UINT32 GBL_EFI_AVB_CONFIRMATION_RESULT;
+```
+
+##### GBL_EFI_AVB_CONFIRMATION_RESULT_DECLINED
+
+The user declined or did not respond in time. The operation is not performed.
+
+##### GBL_EFI_AVB_CONFIRMATION_RESULT_CONFIRMED
+
+The user confirmed. The operation proceeds.
+
+### Parameters
+
+#### Self
+
+A pointer to the `GBL_EFI_AVB_PROTOCOL` instance.
+
+#### Type
+
+The operation to confirm. See
+[`GBL_EFI_AVB_CONFIRMATION_TYPE`][avb_confirmation_type]. The caller must only
+pass `Type` values defined for the firmware's implemented protocol revision.
+
+#### Result
+
+An output parameter updated by firmware with the outcome of the request. See
+[`GBL_EFI_AVB_CONFIRMATION_RESULT`][avb_confirmation_result].
+
+### Description
+
+Called before the operation indicated by `Type` is performed and before any
+device state is modified. Implementations of revision 1.1 or later must provide
+this method.
+
+When prompting the user, the implementation must:
+
+1. Display a confirmation screen requiring physical interaction.
+2. Report `GBL_EFI_AVB_CONFIRMATION_RESULT_DECLINED` if the user does not
+   respond in a reasonable time.
+
+### Status Codes Returned
+
+| Return Code             | Semantics                                                                                                                                                                          |
+| :---------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `EFI_SUCCESS`           | The request was handled and `Result` holds the outcome.                                                                                                                            |
+| `EFI_UNSUPPORTED`       | Confirmation for `Type` is not supported. For optional `Type`, the caller may proceed without prompting the user. Implementations must not return this code for a required `Type`. |
+| `EFI_INVALID_PARAMETER` | `Result` is `NULL`.                                                                                                                                                                |
+| Any other error         | Confirmation failed. The operation is not performed.                                                                                                                               |
+
 ## Status codes returned to `libavb`
 
 Some of the methods across this protocol are initiated by the `libavb`. The
@@ -1170,6 +1300,13 @@ following UEFI error codes are used to communicate results back to the library:
 [write_persistent_value]: #gbl_efi_avb_protocol_writepersistentvalue
 [write_lock_state]: #gbl_efi_avb_protocol_writelockstate
 [factory_data_reset]: #gbl_efi_avb_protocol_factorydatareset
+[request_user_confirmation]: #gbl_efi_avb_protocol_requestuserconfirmation
+[avb_confirmation_type]: #gbl_efi_avb_confirmation_type
+[avb_confirmation_result]: #gbl_efi_avb_confirmation_result
+[unlock_confirmation]:
+  https://source.android.com/docs/security/features/verifiedboot/boot-flow#unlock-confirmation
+[lock_confirmation]:
+  https://source.android.com/docs/security/features/verifiedboot/boot-flow#lock-confirmation
 [custom_protocol_revisions]: efi_integration.md#gbl-custom-protocol-revisions
 [avb_partition_attributes]: #gbl_efi_avb_partition_attributes
 [avb_device_status_unlocked]: #gbl_efi_avb_device_status_unlocked
