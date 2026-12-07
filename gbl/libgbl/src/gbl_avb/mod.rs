@@ -61,6 +61,28 @@ pub struct AvbDeviceStatus {
     pub is_unlockable: bool,
 }
 
+/// Operation that needs the user's confirmation before GBL performs it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ConfirmationType {
+    /// Locking the device (`fastboot flashing lock`).
+    Lock,
+    /// Unlocking the device (`fastboot flashing unlock`).
+    Unlock,
+    /// Locking the critical partitions (`fastboot flashing lock_critical`).
+    LockCritical,
+    /// Unlocking the critical partitions (`fastboot flashing unlock_critical`).
+    UnlockCritical,
+}
+
+/// Outcome of a user confirmation request.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ConfirmationResult {
+    /// The user declined, or didn't respond in time.
+    Declined,
+    /// The user confirmed.
+    Confirmed,
+}
+
 /// Represents AVB vbmeta property.
 pub struct AvbProperty<'a> {
     /// Name of the source partition.

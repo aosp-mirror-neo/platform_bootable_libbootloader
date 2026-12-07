@@ -37,7 +37,7 @@ use efi::{
         device_path::{DevicePathProtocol, DevicePathToTextProtocol},
         dt_fixup::DtFixupProtocol,
         erase_block::EraseBlockProtocol,
-        gbl_efi_avb::GblAvbProtocol,
+        gbl_efi_avb::{GblAvbProtocol, REQUEST_USER_CONFIRMATION_REVISION},
         gbl_efi_avf::GblAvfProtocol,
         gbl_efi_boot_control::GblBootControlProtocol,
         gbl_efi_boot_memory::GblBootMemoryProtocol,
@@ -235,6 +235,12 @@ fn test_gbl_avb(entry: &EfiEntry) -> Result<()> {
         write_lock_state,
     ) {
         res = Err(e);
+    }
+
+    if protocol.revision() >= REQUEST_USER_CONFIRMATION_REVISION {
+        if let Err(e) = field_check!(protocol, request_user_confirmation) {
+            res = Err(e);
+        }
     }
 
     res

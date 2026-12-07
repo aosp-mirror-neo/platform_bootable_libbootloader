@@ -26,7 +26,7 @@ use crate::{
     android_boot::{
         android_load_verify_fixup, get_boot_slot, BootBuffer, LoadedImages, LoadedKernel,
     },
-    gbl_avb::{ops::GblAvbOps, Critical, Fdr},
+    gbl_avb::{ops::GblAvbOps, ConfirmationResult, ConfirmationType, Critical, Fdr},
     gbl_println,
     misc::{
         read_bootloader_message_to, read_misc_gsi_message, read_virtual_ab_message,
@@ -70,6 +70,7 @@ const ERR_CRITICAL_LOCKED: &str = "Device is critical-locked";
 const ERR_UNLOCK_PROHIBITED: &str = "Flashing unlock is not allowed";
 const ERR_ALREADY_LOCKED: &str = "Already locked";
 const ERR_ALREADY_UNLOCKED: &str = "Already unlocked";
+const ERR_NOT_CONFIRMED: &str = "Not confirmed on the device";
 use gbl_async::{block_on, join, join_mut, select, yield_now};
 use gbl_storage::{BlockIo, Disk, Gpt, GptSyncResult};
 use liberror::Error;
@@ -2619,6 +2620,18 @@ where
         // because the DEVICE lock must be unlocked.
         if lock_type == LockType::Critical && !status.is_unlocked {
             return Err(ERR_DEVICE_LOCKED.into());
+        }
+
+        // Request user confirmation before modifying device state.
+        let confirmation = match (lock_type, lock_state) {
+            (LockType::Device, LockState::Locked) => ConfirmationType::Lock,
+            (LockType::Device, LockState::Unlocked) => ConfirmationType::Unlock,
+            (LockType::Critical, LockState::Locked) => ConfirmationType::LockCritical,
+            (LockType::Critical, LockState::Unlocked) => ConfirmationType::UnlockCritical,
+        };
+        match self.gbl_ops.avb_request_user_confirmation(confirmation)? {
+            Some(ConfirmationResult::Confirmed) | None => {}
+            Some(ConfirmationResult::Declined) => return Err(ERR_NOT_CONFIRMED.into()),
         }
 
         if lock_type == LockType::Device {
@@ -8236,6 +8249,7 @@ pub(crate) mod test {
         assert!(gbl_ops.write_lock_state_traces.is_empty());
         assert_eq!(fdr_counter.count(), 0);
         assert!(!gbl_ops.avb_device_status.is_unlocked);
+        assert!(gbl_ops.user_confirmation_traces.is_empty());
     }
 
     #[test]
@@ -8417,6 +8431,163 @@ pub(crate) mod test {
             &INITIAL_CONTENTS
         );
         assert_eq!(fdr_counter.count(), 0);
+    }
+
+    struct LockConfirmationTestResult {
+        confirmations: Vec<ConfirmationType>,
+        lock_writes: Vec<(LockType, LockState)>,
+        fdr_count: usize,
+        userdata_modified: bool,
+    }
+
+    /// Runs fastboot lock `commands` with an FDR-linked `userdata` partition and
+    /// `avb_request_user_confirmation` returning `confirmation_result`.
+    fn run_fastboot_lock_confirmation(
+        is_unlocked: bool,
+        confirmation_result: Result<Option<ConfirmationResult>, liberror::Error>,
+        commands: &[&[u8]],
+        expected_out: &[&[u8]],
+    ) -> LockConfirmationTestResult {
+        const INITIAL_CONTENTS: [u8; KiB!(4)] = [0x11u8; KiB!(4)];
+        let mut storage = FakeGblOpsStorage::default();
+        storage.add_raw_device(c"userdata", INITIAL_CONTENTS);
+        let buffers = vec![Some(vec![0u8; KiB!(1)]); 1];
+        let mut gbl_ops = FakeGblOps::new(&storage);
+        gbl_ops.avb_device_status.is_unlocked = is_unlocked;
+        gbl_ops.avb_device_status.is_unlocked_critical = is_unlocked;
+        gbl_ops.avb_device_status.is_unlockable = true;
+        gbl_ops.user_confirmation_result = Some(confirmation_result);
+        let fdr_counter = CounterCallback::new();
+        let mut fdr_handler = fdr_counter.handler();
+        gbl_ops.factory_data_reset_handler = Some(&mut fdr_handler);
+        gbl_ops.avb_partition_attributes = Some(Ok(vec![SpecializedPartition {
+            name: PartitionName::try_from("userdata").unwrap(),
+            fdr: Fdr::Yes,
+            ..Default::default()
+        }]));
+        let listener: SharedTestListener = Default::default();
+        let (transports, tcp) = (&mut [&listener], &listener);
+        for cmd in commands {
+            listener.add_transport_input(cmd);
+        }
+        listener.add_transport_input(b"continue");
+        block_on(run_gbl_fastboot_stack::<3>(
+            &mut gbl_ops,
+            buffers,
+            transports,
+            Some(tcp),
+            Default::default(),
+        ));
+
+        let mut expected = expected_out.to_vec();
+        expected.push(b"OKAY");
+        assert_eq!(
+            listener.transport_out_queue(),
+            make_expected_transport_out(&expected),
+            "\nActual Transport output:\n{}",
+            listener.dump_transport_out_queue()
+        );
+        let userdata_modified =
+            storage[0].partition_io(None).unwrap().dev().io().storage.borrow().deref()
+                != &INITIAL_CONTENTS;
+        LockConfirmationTestResult {
+            confirmations: gbl_ops.user_confirmation_traces,
+            lock_writes: gbl_ops.write_lock_state_traces,
+            fdr_count: fdr_counter.count(),
+            userdata_modified,
+        }
+    }
+
+    #[test]
+    fn test_fastboot_flashing_lock_unlock_user_confirmed() {
+        let res = run_fastboot_lock_confirmation(
+            // Initially unlocked.
+            true,
+            // Confirmation result.
+            Ok(Some(ConfirmationResult::Confirmed)),
+            // Commands.
+            &[
+                b"flashing lock",
+                b"flashing unlock",
+                b"flashing lock_critical",
+                b"flashing unlock_critical",
+            ],
+            // Expected responses.
+            &[b"OKAY", b"OKAY", b"OKAY", b"OKAY"],
+        );
+        assert_eq!(
+            res.confirmations,
+            vec![
+                ConfirmationType::Lock,
+                ConfirmationType::Unlock,
+                ConfirmationType::LockCritical,
+                ConfirmationType::UnlockCritical,
+            ]
+        );
+        assert_eq!(
+            res.lock_writes,
+            vec![
+                (LockType::Device, LockState::Locked),
+                (LockType::Device, LockState::Unlocked),
+                (LockType::Critical, LockState::Locked),
+                (LockType::Critical, LockState::Unlocked),
+            ]
+        );
+        assert_eq!(res.fdr_count, 2);
+    }
+
+    #[test]
+    fn test_fastboot_flashing_lock_unlock_confirmation_skipped() {
+        let res = run_fastboot_lock_confirmation(
+            // Initially locked.
+            false,
+            // Older firmware revision or unsupported optional confirmation type.
+            Ok(None),
+            // Commands.
+            &[b"flashing unlock"],
+            // Expected responses.
+            &[b"OKAY"],
+        );
+        assert_eq!(res.confirmations, vec![ConfirmationType::Unlock]);
+        assert!(res.userdata_modified);
+        assert_eq!(res.fdr_count, 1);
+        assert_eq!(res.lock_writes, vec![(LockType::Device, LockState::Unlocked)]);
+    }
+
+    #[test]
+    fn test_fastboot_flashing_lock_unlock_user_declined() {
+        let res = run_fastboot_lock_confirmation(
+            // Initially locked.
+            false,
+            // Confirmation result.
+            Ok(Some(ConfirmationResult::Declined)),
+            // Commands.
+            &[b"flashing unlock"],
+            // Expected responses.
+            &[b"FAILNot confirmed on the device"],
+        );
+        assert_eq!(res.confirmations, vec![ConfirmationType::Unlock]);
+        assert!(!res.userdata_modified);
+        assert_eq!(res.fdr_count, 0);
+        assert!(res.lock_writes.is_empty());
+    }
+
+    #[test]
+    fn test_fastboot_flashing_lock_unlock_confirmation_error() {
+        let res = run_fastboot_lock_confirmation(
+            // Initially locked.
+            false,
+            // Confirmation result.
+            Err(liberror::Error::DeviceError),
+            // Commands.
+            &[b"flashing unlock"],
+            // Expected responses.
+            &[b"FAILDeviceError"],
+        );
+        assert_eq!(res.confirmations, vec![ConfirmationType::Unlock]);
+        assert!(!res.userdata_modified);
+        assert_eq!(res.fdr_count, 0);
+        assert!(res.lock_writes.is_empty());
     }
 
     #[test]

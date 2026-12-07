@@ -34,7 +34,8 @@ use core::{
 pub use efi::protocol::{Revision, Versioned};
 use efi_types::{
     EfiInputKey, EfiMacAddress, EfiSimpleNetworkMode, EfiTimestampProperties,
-    GblEfiAvbDeviceStatus, GblEfiAvbKeyValidationStatus, GblEfiAvbLockState, GblEfiAvbLockType,
+    GblEfiAvbConfirmationResult, GblEfiAvbConfirmationType, GblEfiAvbDeviceStatus,
+    GblEfiAvbKeyValidationStatus, GblEfiAvbLockState, GblEfiAvbLockType,
     GblEfiAvbVerificationResult, GblEfiFastbootCommandExecResult, GblEfiFastbootMessageType,
     GblEfiVerifiedDeviceTree,
 };
@@ -393,6 +394,8 @@ pub mod gbl_efi_avb {
         pub write_lock_state_result: Option<Result<()>>,
         /// Expected return value from `factory_data_reset`.
         pub factory_data_reset_result: Option<Result<()>>,
+        /// Expected return value from `request_user_confirmation`.
+        pub request_user_confirmation_result: Option<Result<Option<GblEfiAvbConfirmationResult>>>,
     }
 
     impl MockGblAvbProtocol {
@@ -469,6 +472,14 @@ pub mod gbl_efi_avb {
         /// Wraps `GBL_EFI_AVB_PROTOCOL.FactoryDataReset()`.
         pub fn factory_data_reset(&self) -> Result<()> {
             self.factory_data_reset_result.unwrap()
+        }
+
+        /// Wraps `GBL_EFI_AVB_PROTOCOL.RequestUserConfirmation()`.
+        pub fn request_user_confirmation(
+            &self,
+            _confirmation_type: GblEfiAvbConfirmationType,
+        ) -> Result<Option<GblEfiAvbConfirmationResult>> {
+            self.request_user_confirmation_result.unwrap()
         }
     }
 
