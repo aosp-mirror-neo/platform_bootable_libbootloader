@@ -67,7 +67,7 @@ use libgbl::{
     gbl_avb::{
         state::{BootStateColor, KeyValidationStatus, VerificationStatus},
         ArrayMaxParts, ArrayMaxSpecializedParts, AvbDeviceStatus, AvbPartition, AvbProperty,
-        LoadPartition, SpecializedPartition,
+        ConfirmationResult, ConfirmationType, LoadPartition, SpecializedPartition,
     },
     gbl_println,
     metrics::{FirmwareVersion, FirmwareVersionMetrics, GblMetrics, GblTime},
@@ -1002,6 +1002,33 @@ impl<'a, 'b> GblOps<'b> for Ops<'a, 'b> {
         };
 
         self.open_avb_protocol()?.write_lock_state(lock_type, lock_state)
+    }
+
+    fn avb_request_user_confirmation(
+        &mut self,
+        confirmation: ConfirmationType,
+    ) -> Result<Option<ConfirmationResult>> {
+        let confirmation_type = match confirmation {
+            ConfirmationType::Lock => efi_types::GBL_EFI_AVB_CONFIRMATION_TYPE_LOCK,
+            ConfirmationType::Unlock => efi_types::GBL_EFI_AVB_CONFIRMATION_TYPE_UNLOCK,
+            ConfirmationType::LockCritical => {
+                efi_types::GBL_EFI_AVB_CONFIRMATION_TYPE_LOCK_CRITICAL
+            }
+            ConfirmationType::UnlockCritical => {
+                efi_types::GBL_EFI_AVB_CONFIRMATION_TYPE_UNLOCK_CRITICAL
+            }
+        };
+
+        match self.open_avb_protocol()?.request_user_confirmation(confirmation_type)? {
+            None => Ok(None),
+            Some(efi_types::GBL_EFI_AVB_CONFIRMATION_RESULT_DECLINED) => {
+                Ok(Some(ConfirmationResult::Declined))
+            }
+            Some(efi_types::GBL_EFI_AVB_CONFIRMATION_RESULT_CONFIRMED) => {
+                Ok(Some(ConfirmationResult::Confirmed))
+            }
+            Some(_) => Err(Error::InvalidInput),
+        }
     }
 
     fn fastboot_get_unlock_ability(&mut self) -> Result<Unlockability> {
@@ -2148,6 +2175,75 @@ mod test {
         let installed = mock_efi.install();
         let mut ops = Ops::new(installed.entry(), &[], None, 0);
         assert_eq!(ops.factory_data_reset(), Err(Error::NotFound));
+    }
+
+    /// Calls `Ops::avb_request_user_confirmation()` with the AVB protocol returning `result`.
+    fn request_user_confirmation_test(
+        result: Result<Option<efi_types::GblEfiAvbConfirmationResult>>,
+    ) -> Result<Option<ConfirmationResult>> {
+        let mut mock_efi = MockEfi::new();
+        let mut avb = GblAvbProtocol::default();
+        avb.request_user_confirmation_result = Some(result);
+        mock_efi.boot_services.expect_find_first_and_open::<GblAvbProtocol>().return_const(Ok(avb));
+
+        let installed = mock_efi.install();
+        let mut ops = Ops::new(installed.entry(), &[], None, 0);
+        ops.avb_request_user_confirmation(ConfirmationType::Unlock)
+    }
+
+    #[test]
+    fn ops_avb_request_user_confirmation_maps_results() {
+        assert_eq!(
+            request_user_confirmation_test(Ok(Some(
+                efi_types::GBL_EFI_AVB_CONFIRMATION_RESULT_CONFIRMED
+            ))),
+            Ok(Some(ConfirmationResult::Confirmed))
+        );
+        assert_eq!(
+            request_user_confirmation_test(Ok(Some(
+                efi_types::GBL_EFI_AVB_CONFIRMATION_RESULT_DECLINED
+            ))),
+            Ok(Some(ConfirmationResult::Declined))
+        );
+        assert_eq!(request_user_confirmation_test(Ok(None)), Ok(None));
+    }
+
+    #[test]
+    fn ops_avb_request_user_confirmation_unknown_result_fails() {
+        assert_eq!(
+            request_user_confirmation_test(Ok(Some(efi_types::GblEfiAvbConfirmationResult(
+                u32::MAX
+            )))),
+            Err(Error::InvalidInput)
+        );
+    }
+
+    #[test]
+    fn ops_avb_request_user_confirmation_error() {
+        assert_eq!(
+            request_user_confirmation_test(Err(Error::DeviceError)),
+            Err(Error::DeviceError)
+        );
+        assert_eq!(
+            request_user_confirmation_test(Err(Error::Unsupported)),
+            Err(Error::Unsupported)
+        );
+    }
+
+    #[test]
+    fn ops_avb_request_user_confirmation_protocol_not_found() {
+        let mut mock_efi = MockEfi::new();
+        mock_efi
+            .boot_services
+            .expect_find_first_and_open::<GblAvbProtocol>()
+            .return_once(|| Err(Error::NotFound));
+
+        let installed = mock_efi.install();
+        let mut ops = Ops::new(installed.entry(), &[], None, 0);
+        assert_eq!(
+            ops.avb_request_user_confirmation(ConfirmationType::Unlock),
+            Err(Error::NotFound)
+        );
     }
 
     #[test]

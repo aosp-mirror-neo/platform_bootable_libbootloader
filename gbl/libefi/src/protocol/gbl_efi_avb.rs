@@ -22,9 +22,11 @@ use crate::{
 use arrayvec::ArrayVec;
 use core::{ffi::CStr, ptr::null};
 use efi_types::{
-    EfiGuid, GblEfiAvbDeviceStatus, GblEfiAvbKeyValidationStatus, GblEfiAvbLockState,
-    GblEfiAvbLockType, GblEfiAvbPartitionAttributes, GblEfiAvbProtocol,
-    GblEfiAvbVerificationResult, GBL_EFI_AVB_PARTITION_FLAG_FDR,
+    EfiGuid, GblEfiAvbConfirmationResult, GblEfiAvbConfirmationType, GblEfiAvbDeviceStatus,
+    GblEfiAvbKeyValidationStatus, GblEfiAvbLockState, GblEfiAvbLockType,
+    GblEfiAvbPartitionAttributes, GblEfiAvbProtocol, GblEfiAvbVerificationResult,
+    GBL_EFI_AVB_CONFIRMATION_RESULT_DECLINED, GBL_EFI_AVB_CONFIRMATION_TYPE_LOCK_CRITICAL,
+    GBL_EFI_AVB_CONFIRMATION_TYPE_UNLOCK_CRITICAL, GBL_EFI_AVB_PARTITION_FLAG_FDR,
     GBL_EFI_AVB_PARTITION_FLAG_FLASH_CRITICAL, GBL_EFI_AVB_PARTITION_FLAG_VERIFY,
     GBL_EFI_AVB_PARTITION_FLAG_VERIFY_IF_EXISTS, GBL_EFI_AVB_PROTOCOL_GUID_U64_0,
     GBL_EFI_AVB_PROTOCOL_GUID_U64_1, GBL_EFI_AVB_PROTOCOL_REVISION,
@@ -36,6 +38,9 @@ use libgbl::gbl_avb::{Critical, Fdr, PartitionName, SpecializedPartition, Verifi
 pub struct GblAvbProtocol;
 
 versioned_protocol!(GblAvbProtocol, GBL_EFI_AVB_PROTOCOL_REVISION);
+
+/// The first protocol revision providing `RequestUserConfirmation()`.
+pub const REQUEST_USER_CONFIRMATION_REVISION: Revision = Revision { major: 1, minor: 1 };
 
 impl ProtocolInfo for GblAvbProtocol {
     type InterfaceType = GblEfiAvbProtocol;
@@ -321,6 +326,58 @@ impl Protocol<'_, GblAvbProtocol> {
         // Safety: `self.interface_ptr()` points to a valid object established by `Protocol::new()`.
         unsafe { efi_call!(self.interface().factory_data_reset, self.interface_ptr()) }
     }
+
+    /// Wraps `GBL_EFI_AVB_PROTOCOL.RequestUserConfirmation()`.
+    ///
+    /// Returns `Ok(None)` on protocol revisions that predate the method or when a non-required
+    /// confirmation type returns `EFI_UNSUPPORTED`. Returns `Err(Error::Unsupported)` when a
+    /// required confirmation type returns `EFI_UNSUPPORTED`.
+    pub fn request_user_confirmation(
+        &self,
+        confirmation_type: GblEfiAvbConfirmationType,
+    ) -> Result<Option<GblEfiAvbConfirmationResult>> {
+        // Check revision before accessing the field.
+        // TODO(b/573389119): `self.revision()` creates `&GblEfiAvbProtocol` (UB on rev < 1.1).
+        if self.revision() < REQUEST_USER_CONFIRMATION_REVISION {
+            return Ok(None);
+        }
+
+        const OPTIONAL_TYPES: &[GblEfiAvbConfirmationType] = &[
+            GBL_EFI_AVB_CONFIRMATION_TYPE_LOCK_CRITICAL,
+            GBL_EFI_AVB_CONFIRMATION_TYPE_UNLOCK_CRITICAL,
+        ];
+
+        let mut result = GBL_EFI_AVB_CONFIRMATION_RESULT_DECLINED;
+
+        // SAFETY:
+        // * `self.interface_ptr()` points to a valid object established by `Protocol::new()`.
+        // * `request_user_confirmation` is guaranteed to exist as the revision is checked above.
+        // * `&mut result` is non-null, aligned, and exclusive for the call. `result` is an
+        //   initialized transparent `u32` newtype, so any `u32` written by firmware is valid.
+        let status = unsafe {
+            efi_call!(
+                self.interface().request_user_confirmation,
+                self.interface_ptr(),
+                confirmation_type,
+                &mut result,
+            )
+        };
+
+        match status {
+            Ok(()) => Ok(Some(result)),
+            Err(Error::Unsupported) if OPTIONAL_TYPES.contains(&confirmation_type) => Ok(None),
+            Err(Error::Unsupported) => {
+                efi_println!(
+                    self.efi_entry(),
+                    "GBL_EFI_AVB_PROTOCOL revision {} must support confirmation type {}",
+                    self.revision(),
+                    confirmation_type.0
+                );
+                Err(Error::Unsupported)
+            }
+            Err(e) => Err(e),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -330,7 +387,9 @@ mod test {
     use efi_types::defs::{
         EfiStatus, GblEfiAvbBootColorFlags, GblEfiAvbDeviceStatus, EFI_STATUS_ACCESS_DENIED,
         EFI_STATUS_BUFFER_TOO_SMALL, EFI_STATUS_INVALID_PARAMETER, EFI_STATUS_OUT_OF_RESOURCES,
-        EFI_STATUS_SUCCESS, GBL_EFI_AVB_BOOT_COLOR_RED,
+        EFI_STATUS_SUCCESS, EFI_STATUS_UNSUPPORTED, GBL_EFI_AVB_BOOT_COLOR_RED,
+        GBL_EFI_AVB_CONFIRMATION_RESULT_CONFIRMED, GBL_EFI_AVB_CONFIRMATION_TYPE_LOCK,
+        GBL_EFI_AVB_CONFIRMATION_TYPE_UNLOCK,
     };
     use std::{
         cell::Cell,
@@ -1193,5 +1252,182 @@ mod test {
         run_test_with_mock_protocol(c_interface, |avb_protocol| {
             assert_eq!(avb_protocol.factory_data_reset(), Err(Error::AccessDenied));
         });
+    }
+
+    /// `GBL_EFI_AVB_PROTOCOL` revision 1.0, which doesn't have `RequestUserConfirmation()`.
+    const REVISION_1_0: u64 = 1 << 16;
+
+    /// Signature of `GBL_EFI_AVB_PROTOCOL.RequestUserConfirmation()`.
+    type RequestUserConfirmationFn = unsafe extern "efiapi" fn(
+        *mut GblEfiAvbProtocol,
+        GblEfiAvbConfirmationType,
+        *mut GblEfiAvbConfirmationResult,
+    ) -> EfiStatus;
+
+    /// C callback implementation that confirms unlocking the device.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that `result` is non-null, properly aligned for
+    /// `GblEfiAvbConfirmationResult`, and valid for exclusive writes for the duration of this call.
+    unsafe extern "efiapi" fn c_confirm_unlock(
+        _: *mut GblEfiAvbProtocol,
+        confirmation_type: GblEfiAvbConfirmationType,
+        result: *mut GblEfiAvbConfirmationResult,
+    ) -> EfiStatus {
+        assert_eq!(confirmation_type, GBL_EFI_AVB_CONFIRMATION_TYPE_UNLOCK);
+        // SAFETY: `result` is non-null, aligned, and valid for exclusive writes per `# Safety`.
+        unsafe { *result = GBL_EFI_AVB_CONFIRMATION_RESULT_CONFIRMED };
+        EFI_STATUS_SUCCESS
+    }
+
+    /// C callback implementation that doesn't support the confirmation type.
+    extern "efiapi" fn c_return_unsupported(
+        _: *mut GblEfiAvbProtocol,
+        _: GblEfiAvbConfirmationType,
+        _: *mut GblEfiAvbConfirmationResult,
+    ) -> EfiStatus {
+        EFI_STATUS_UNSUPPORTED
+    }
+
+    /// C callback implementation that returns success without setting the result.
+    extern "efiapi" fn c_result_not_set(
+        _: *mut GblEfiAvbProtocol,
+        _: GblEfiAvbConfirmationType,
+        _: *mut GblEfiAvbConfirmationResult,
+    ) -> EfiStatus {
+        EFI_STATUS_SUCCESS
+    }
+
+    /// Calls `request_user_confirmation()` on a protocol with the given revision and callback.
+    fn request_user_confirmation_test(
+        revision: u64,
+        callback: Option<RequestUserConfirmationFn>,
+        confirmation_type: GblEfiAvbConfirmationType,
+    ) -> Result<Option<GblEfiAvbConfirmationResult>> {
+        let c_interface = GblEfiAvbProtocol {
+            revision,
+            request_user_confirmation: callback,
+            ..Default::default()
+        };
+
+        let mut res = None;
+        run_test_with_mock_protocol(c_interface, |avb_protocol| {
+            res = Some(avb_protocol.request_user_confirmation(confirmation_type))
+        });
+        res.unwrap()
+    }
+
+    #[test]
+    fn request_user_confirmation_returns_result() {
+        assert_eq!(
+            request_user_confirmation_test(
+                GBL_EFI_AVB_PROTOCOL_REVISION,
+                Some(c_confirm_unlock),
+                GBL_EFI_AVB_CONFIRMATION_TYPE_UNLOCK
+            ),
+            Ok(Some(GBL_EFI_AVB_CONFIRMATION_RESULT_CONFIRMED))
+        );
+    }
+
+    #[test]
+    fn request_user_confirmation_result_not_set_declines() {
+        // Leaving `result` unset fails closed as declined for any confirmation type.
+        for confirmation_type in
+            [GBL_EFI_AVB_CONFIRMATION_TYPE_UNLOCK, GBL_EFI_AVB_CONFIRMATION_TYPE_UNLOCK_CRITICAL]
+        {
+            assert_eq!(
+                request_user_confirmation_test(
+                    GBL_EFI_AVB_PROTOCOL_REVISION,
+                    Some(c_result_not_set),
+                    confirmation_type
+                ),
+                Ok(Some(GBL_EFI_AVB_CONFIRMATION_RESULT_DECLINED))
+            );
+        }
+    }
+
+    #[test]
+    fn request_user_confirmation_old_revision_unsupported() {
+        // Revision 1.0 doesn't have the method. It must not be called: the struct ends before it.
+        assert_eq!(
+            request_user_confirmation_test(
+                REVISION_1_0,
+                Some(c_confirm_unlock),
+                GBL_EFI_AVB_CONFIRMATION_TYPE_UNLOCK
+            ),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn request_user_confirmation_missing_method_fails() {
+        // Revision 1.1 implementations must provide the method.
+        assert_eq!(
+            request_user_confirmation_test(
+                GBL_EFI_AVB_PROTOCOL_REVISION,
+                None,
+                GBL_EFI_AVB_CONFIRMATION_TYPE_UNLOCK
+            ),
+            Err(Error::NotFound)
+        );
+    }
+
+    #[test]
+    fn request_user_confirmation_required_type_unsupported_fails() {
+        // Required and unknown confirmation types must fail closed on `EFI_UNSUPPORTED`.
+        for confirmation_type in [
+            GBL_EFI_AVB_CONFIRMATION_TYPE_LOCK,
+            GBL_EFI_AVB_CONFIRMATION_TYPE_UNLOCK,
+            GblEfiAvbConfirmationType(u32::MAX),
+        ] {
+            assert_eq!(
+                request_user_confirmation_test(
+                    GBL_EFI_AVB_PROTOCOL_REVISION,
+                    Some(c_return_unsupported),
+                    confirmation_type
+                ),
+                Err(Error::Unsupported)
+            );
+        }
+    }
+
+    #[test]
+    fn request_user_confirmation_optional_type_unsupported() {
+        // The critical lock confirmations may be reported as unsupported.
+        for confirmation_type in [
+            GBL_EFI_AVB_CONFIRMATION_TYPE_LOCK_CRITICAL,
+            GBL_EFI_AVB_CONFIRMATION_TYPE_UNLOCK_CRITICAL,
+        ] {
+            assert_eq!(
+                request_user_confirmation_test(
+                    GBL_EFI_AVB_PROTOCOL_REVISION,
+                    Some(c_return_unsupported),
+                    confirmation_type
+                ),
+                Ok(None)
+            );
+        }
+    }
+
+    #[test]
+    fn request_user_confirmation_error() {
+        // C callback implementation that returns an error.
+        extern "efiapi" fn c_return_error(
+            _: *mut GblEfiAvbProtocol,
+            _: GblEfiAvbConfirmationType,
+            _: *mut GblEfiAvbConfirmationResult,
+        ) -> EfiStatus {
+            EFI_STATUS_ACCESS_DENIED
+        }
+
+        assert_eq!(
+            request_user_confirmation_test(
+                GBL_EFI_AVB_PROTOCOL_REVISION,
+                Some(c_return_error),
+                GBL_EFI_AVB_CONFIRMATION_TYPE_UNLOCK
+            ),
+            Err(Error::AccessDenied)
+        );
     }
 }

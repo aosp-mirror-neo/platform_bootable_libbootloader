@@ -18,8 +18,8 @@ use crate::{
     constants::FASTBOOT_PARTITION_TYPE_LEN,
     gbl_avb::{
         state::{KeyValidationStatus, VerificationStatus},
-        ArrayMaxSpecializedParts, AvbDeviceStatus, AvbPartition, AvbProperty, Fdr, LoadPartition,
-        PartitionName, SpecializedPartition,
+        ArrayMaxSpecializedParts, AvbDeviceStatus, AvbPartition, AvbProperty, ConfirmationResult,
+        ConfirmationType, Fdr, LoadPartition, PartitionName, SpecializedPartition,
     },
     gbl_println,
     metrics::{FirmwareVersionMetrics, GblMetrics, GblTime, Stopwatch},
@@ -558,6 +558,19 @@ pub trait GblOps<'a> {
         lock_type: LockType,
         lock_state: LockState,
     ) -> Result<(), Error>;
+
+    /// Asks the user to confirm `confirmation` before GBL performs it.
+    ///
+    /// # Returns
+    ///
+    /// * `Ok(Some(ConfirmationResult::Confirmed))` if the user confirmed.
+    /// * `Ok(Some(ConfirmationResult::Declined))` if the user declined or didn't respond in time.
+    /// * `Ok(None)` if the platform doesn't provide this confirmation and it is not required.
+    /// * `Err` if the confirmation could not be obtained.
+    fn avb_request_user_confirmation(
+        &mut self,
+        confirmation: ConfirmationType,
+    ) -> Result<Option<ConfirmationResult>, Error>;
 
     /// Handler for `fastboot flashing get_unlock_ability`.
     ///
@@ -1161,6 +1174,14 @@ impl<'r, 'a: 'r, T: GblOps<'a>> GblOps<'a> for RambootOps<'r, T> {
         unreachable!();
     }
 
+    fn avb_request_user_confirmation(
+        &mut self,
+        _: ConfirmationType,
+    ) -> Result<Option<ConfirmationResult>, Error> {
+        // Ramboot should not need this.
+        unreachable!();
+    }
+
     fn fastboot_get_unlock_ability(&mut self) -> Result<Unlockability, Error> {
         // Ramboot should not need this.
         unreachable!();
@@ -1542,6 +1563,13 @@ pub(crate) mod test {
 
         /// Stores the inputs of `avb_write_lock_state()` call.
         pub write_lock_state_traces: Vec<(LockType, LockState)>,
+
+        /// For return by `avb_request_user_confirmation()`.
+        /// If not set, it returns `Ok(None)`.
+        pub user_confirmation_result: Option<Result<Option<ConfirmationResult>, Error>>,
+
+        /// Stores the inputs of `avb_request_user_confirmation()` call.
+        pub user_confirmation_traces: Vec<ConfirmationType>,
 
         /// Handler for `get_partition_buffer`. `'p` is the lifetime of the returned buffers.
         pub get_partition_buffer_handler:
@@ -2089,6 +2117,14 @@ pub(crate) mod test {
             Ok(())
         }
 
+        fn avb_request_user_confirmation(
+            &mut self,
+            confirmation: ConfirmationType,
+        ) -> Result<Option<ConfirmationResult>, Error> {
+            self.user_confirmation_traces.push(confirmation);
+            self.user_confirmation_result.unwrap_or(Ok(None))
+        }
+
         fn fastboot_get_unlock_ability(&mut self) -> Result<Unlockability, Error> {
             Ok(self
                 .avb_read_device_status()
@@ -2478,6 +2514,13 @@ pub(crate) mod test {
         }
 
         fn avb_write_lock_state(&mut self, _: LockType, _: LockState) -> Result<(), Error> {
+            Err(Error::Unsupported)
+        }
+
+        fn avb_request_user_confirmation(
+            &mut self,
+            _: ConfirmationType,
+        ) -> Result<Option<ConfirmationResult>, Error> {
             Err(Error::Unsupported)
         }
 
