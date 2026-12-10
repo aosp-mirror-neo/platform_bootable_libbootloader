@@ -16,3 +16,8 @@ alias(
     name = "gbl_efi_dist",
     actual = "@gbl//efi:gbl_efi_dist",
 )
+
+alias(
+    name = "gbl_efi_prod_dist",
+    actual = "@gbl//efi:gbl_efi_prod_dist",
+)

@@ -341,3 +341,40 @@ gbl_rust_crate_repository = repository_rule(
         "crate_features": attr.string_list(doc = "The `crate_features` field."),
     },
 )
+
+def _gbl_dev_only_repository_impl(repo_ctx):
+    repo_name = repo_ctx.original_name
+    actual = repo_ctx.attr.actual
+    aliases = [
+        """alias(
+    name = "{target}",
+    actual = select(
+        {{"@gbl//toolchain:dev": "{actual}//:{target}"}},
+        no_match_error = "@{repo_name}//:{target} is dev-only and must not be used in prod builds",
+    ),
+    visibility = ["//visibility:public"],
+)""".format(target = target, actual = actual, repo_name = repo_name)
+        for target in repo_ctx.attr.targets
+    ]
+    repo_ctx.file("BUILD", "\n\n".join(aliases) + "\n")
+
+gbl_dev_only_repository = repository_rule(
+    doc = """Wraps targets from another repository behind a `@gbl//toolchain:dev` gate.
+
+    Any prod target that depends on a wrapped target fails at analysis time with
+    `no_match_error` even when the underlying repository is present on disk,
+    while prod builds that omit the dependency never fetch the underlying
+    repository.
+    """,
+    implementation = _gbl_dev_only_repository_impl,
+    attrs = {
+        "actual": attr.string(
+            mandatory = True,
+            doc = "Underlying repository name (e.g. `@zbi_ungated`).",
+        ),
+        "targets": attr.string_list(
+            mandatory = True,
+            doc = "Target names in `actual` to expose via dev-gated `alias` rules.",
+        ),
+    },
+)

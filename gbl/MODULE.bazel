@@ -42,6 +42,8 @@ use_repo(gbl_repositories_ext, "rust_prebuilts")
 
 local_repository = use_repo_rule("@bazel_tools//tools/build_defs/repo:local.bzl", "local_repository")
 
+gbl_dev_only_repository = use_repo_rule("//toolchain:gbl_new_local_repository.bzl", "gbl_dev_only_repository")
+
 gbl_new_local_repository = use_repo_rule("//toolchain:gbl_new_local_repository.bzl", "gbl_new_local_repository")
 
 gbl_rust_crate_repository = use_repo_rule("//toolchain:gbl_new_local_repository.bzl", "gbl_rust_crate_repository")
@@ -1230,8 +1232,14 @@ gbl_rust_crate_repository(
 )
 
 local_repository(
-    name = "zbi",
+    name = "zbi_ungated",  # Raw prebuilt; depend on `@zbi` instead.
     path = "prebuilts/fuchsia_sdk/",
+)
+
+gbl_dev_only_repository(
+    name = "zbi",
+    actual = "@zbi_ungated",
+    targets = ["zbi"],
 )
 
 gbl_rust_crate_repository(

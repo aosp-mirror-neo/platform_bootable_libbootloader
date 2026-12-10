@@ -19,28 +19,37 @@ package(
     default_visibility = ["//visibility:public"],
 )
 
-# Build-only coverage for targets that aren't reachable from `gbl_efi_dist` or
-# any test, so that presubmit catches breakages in them.
+# Build-only coverage for prod targets and prod dist packaging.
 build_test(
-    name = "extra_targets_build_test",
+    name = "extra_targets_prod_build_test",
     targets = [
-        "@gbl//efi:aarch64_debug_dev",
         "@gbl//efi:aarch64_debug_prod",
-        "@gbl//efi:x86_64_debug_dev",
+        "@gbl//efi:gbl_efi_prod_dist",
+        "@gbl//efi:gbl_efi_prod_dist_files",
         "@gbl//efi:x86_64_debug_prod",
         "@gbl//protocol_integration:protocol_integration_optional",
         "@gbl//protocol_integration:protocol_integration_required",
     ],
 )
 
+# Build-only coverage for dev targets that aren't reachable from `gbl_efi_dist`
+# or any test, so that presubmit catches breakages in them.
+build_test(
+    name = "extra_targets_build_test",
+    targets = [
+        "@gbl//efi:aarch64_debug_dev",
+        "@gbl//efi:x86_64_debug_dev",
+    ],
+)
+
+# Prod-only test suite excluding dev-only targets.
 test_suite(
-    name = "tests",
+    name = "tests_prod",
     tests = [
-        ":extra_targets_build_test",
+        ":extra_targets_prod_build_test",
         "@gbl//:bazel_test",
         "@gbl//:readme_test",
         "@gbl//efi:test",
-        "@gbl//efi:test_dev",
         "@gbl//libabr:libabr_tests",
         "@gbl//libasync:libasync_test",
         "@gbl//libboot:libboot_test",
@@ -56,7 +65,6 @@ test_suite(
         "@gbl//libefi:efi_avb_test",
         "@gbl//libefi:libefi_rng_test",
         "@gbl//libefi:libefi_test",
-        "@gbl//libefi:libefi_test_dev",
         "@gbl//libefi:mocks_test",
         "@gbl//libefi_types:gbl_protocols_license_test",
         "@gbl//libefi_types:libefi_types_doc_test",
@@ -67,7 +75,6 @@ test_suite(
         "@gbl//libfdt:libfdt_test",
         "@gbl//libfit:libfit_test",
         "@gbl//libgbl:libgbl_test",
-        "@gbl//libgbl:libgbl_test_dev",
         "@gbl//libgblutils:test",
         "@gbl//libgblutils:testutils_test",
         "@gbl//liblp:liblp_test",
@@ -80,6 +87,17 @@ test_suite(
         "@gbl//libutils:libutils_doc_test",
         "@gbl//libutils:test",
         "@gbl//signtool:gblsigntool_test",
+    ],
+)
+
+test_suite(
+    name = "tests",
+    tests = [
+        ":extra_targets_build_test",
+        ":tests_prod",
+        "@gbl//efi:test_dev",
+        "@gbl//libefi:libefi_test_dev",
+        "@gbl//libgbl:libgbl_test_dev",
         "@gbl//tests/qemu:tests",
     ],
 )
