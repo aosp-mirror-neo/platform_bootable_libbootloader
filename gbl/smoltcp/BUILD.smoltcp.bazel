@@ -54,11 +54,16 @@ EOT
 
 rust_library(
     name = "smoltcp",
-    srcs = glob(
-        ["**/*.rs"],
-    ) + [
-        "src/config.rs",
-    ],
+    # TCP in the bootloader can be a significant attack vector; only allow it
+    # for dev boards. Use `select(..., no_match_error = ...)` instead of
+    # `target_compatible_with` so prod builds fail at analysis time rather than
+    # silently skipping targets in test suites.
+    srcs = select(
+        {
+            "@gbl//toolchain:dev": glob(["**/*.rs"]) + ["src/config.rs"],
+        },
+        no_match_error = "@smoltcp is dev-only and must not be used in prod builds",
+    ),
     applicable_licenses = [":license"],
     crate_features = [
         "medium-ethernet",
@@ -80,9 +85,6 @@ rust_library(
     rustc_flags = [
         "--cap-lints=allow",
     ],
-    # TCP in the bootloader can be a significant attack vector, only allow
-    # it for dev boards.
-    target_compatible_with = ["@gbl//toolchain:dev"],
     deps = [
         "@bitflags",
         "@byteorder",

@@ -372,15 +372,49 @@ genrule(
     """,
 )
 
+# Single source of truth for shipped prod EFI images and optional PDBs
+# (RISC-V is ELF, so no PDB).
+PROD_IMAGES = {
+    "aarch64": (":aarch64_prod", ":aarch64_prod_pdb"),
+    "x86_64": (":x86_64_prod", ":x86_64_prod_pdb"),
+}
+
+# Collects only licenses used by shipping prod GBL EFI binaries per architecture
+# (excluding dev-only dependencies such as libzbi and smoltcp, and avoiding
+# cross-architecture notices such as ARM Trusted Firmware on x86_64 or musl on
+# aarch64).
+[
+    merged_license(
+        name = arch + "_prod_merged_license",
+        out = "LICENSE_%s_prod" % arch,
+        deps = [efi],
+    )
+    for arch, (efi, _) in PROD_IMAGES.items()
+]
+
 filegroup(
-    name = "all_platforms",
+    name = "prod_efi_images",
+    srcs = [efi for efi, _ in PROD_IMAGES.values()],
+)
+
+filegroup(
+    name = "prod_images",
+    srcs = [t for pair in PROD_IMAGES.values() for t in pair if t],
+)
+
+filegroup(
+    name = "prod_licenses",
+    srcs = [":%s_prod_merged_license" % arch for arch in PROD_IMAGES],
+)
+
+# Dev variants, unshipped prod builds (riscv64), and legacy test copies.
+filegroup(
+    name = "dev_images",
     srcs = [
         ":aarch64_dev",
         ":aarch64_dev_bootstub",
         ":aarch64_dev_bootstub_pdb",
         ":aarch64_dev_pdb",
-        ":aarch64_prod",
-        ":aarch64_prod_pdb",
         ":copies_for_tests",
         ":riscv64_dev",
         ":riscv64_prod",
@@ -388,8 +422,14 @@ filegroup(
         ":x86_64_dev_bootstub",
         ":x86_64_dev_bootstub_pdb",
         ":x86_64_dev_pdb",
-        ":x86_64_prod",
-        ":x86_64_prod_pdb",
+    ],
+)
+
+filegroup(
+    name = "all_platforms",
+    srcs = [
+        ":dev_images",
+        ":prod_images",
     ],
 )
 
@@ -400,33 +440,12 @@ merged_license(
     deps = [":all_platforms"],
 )
 
-filegroup(
-    name = "all_platforms_prod",
-    srcs = [
-        ":aarch64_prod",
-        ":x86_64_prod",
-    ],
-)
-
-# Collects only licenses used by shipping prod GBL EFI binaries per architecture
-# (excluding dev-only dependencies such as libzbi and smoltcp, and avoiding
-# cross-architecture notices such as ARM Trusted Firmware on x86_64 or musl on
-# aarch64).
-merged_license(
-    name = "aarch64_prod_merged_license",
-    out = "LICENSE_aarch64_prod",
-    deps = [":aarch64_prod"],
-)
-
-merged_license(
-    name = "x86_64_prod_merged_license",
-    out = "LICENSE_x86_64_prod",
-    deps = [":x86_64_prod"],
-)
-
+# Only package `.efi` binaries into `gbl-img-*.zip`: `gblsigntool sign_archive`
+# only signs and re-zips `gbl*.efi` entries, so PDBs would bloat the unsigned
+# archive and be dropped during signing.
 pkg_zip(
     name = "gbl_efi_prod_zip",
-    srcs = [":all_platforms_prod"],
+    srcs = [":prod_efi_images"],
     out = "gbl-img-{}.zip".format(IMG_ARCHIVE_TAG),
     visibility = ["//visibility:private"],
 )
@@ -453,23 +472,39 @@ pkg_zip(
 )
 
 pkg_files(
-    name = "gbl_efi_dist_files",
+    name = "gbl_efi_prod_dist_files",
     srcs = [
-        ":aarch64_prod_merged_license",
-        ":all_platforms",
-        ":all_platforms_merged_license",
         ":gbl_efi_prod_zip",
         ":gbl_resources_zip",
-        ":x86_64_prod_merged_license",
+        ":prod_images",
+        ":prod_licenses",
+    ],
+    strip_prefix = strip_prefix.files_only(),
+)
+
+pkg_files(
+    name = "gbl_efi_dev_dist_files",
+    srcs = [
+        ":all_platforms_merged_license",
+        ":dev_images",
     ],
     strip_prefix = strip_prefix.files_only(),
     visibility = ["//visibility:private"],
 )
 
 pkg_install(
+    name = "gbl_efi_prod_dist",
+    srcs = [
+        ":gbl_efi_prod_dist_files",
+    ],
+    destdir = "out/gbl_efi/",
+)
+
+pkg_install(
     name = "gbl_efi_dist",
     srcs = [
-        ":gbl_efi_dist_files",
+        ":gbl_efi_dev_dist_files",
+        ":gbl_efi_prod_dist_files",
     ],
     destdir = "out/gbl_efi/",
 )
